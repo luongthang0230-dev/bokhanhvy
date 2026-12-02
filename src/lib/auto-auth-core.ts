@@ -650,7 +650,18 @@ export async function autoSessionAcquireCore(
 export async function autoSessionCheckCore(
   accessToken: string,
   d: DeviceInfo,
-): Promise<Ok<{ state: "ok" | "kicked"; server_time: number }> | Fail> {
+): Promise<
+  | Ok<{
+      state: "ok" | "kicked";
+      server_time: number;
+      role: AutoRole;
+      message: string;
+      profile: AutoProfile;
+      contact: string;
+      update_url: string;
+    }>
+  | Fail
+> {
   const who = await requireMember(accessToken);
   if (!who.ok) return who;
   const dev = cleanDevice(d);
@@ -665,7 +676,19 @@ export async function autoSessionCheckCore(
     p_platform: dev.platform,
   });
   if (error) return { ok: false, error: error.message || "Không kiểm tra được phiên đăng nhập." };
-  return { ok: true, state: data === "kicked" ? "kicked" : "ok", server_time: nowS() };
+  // Gửi kèm hồ sơ (như "me") -> app không phải gọi "me" định kỳ nữa. Member đã đọc sẵn ở requireMember, settings có nhớ 5 phút: không tốn thêm truy vấn.
+  const settings = await getSettingsCore();
+  const ev = evaluate(who.member, settings.contact);
+  return {
+    ok: true,
+    state: data === "kicked" ? "kicked" : "ok",
+    server_time: nowS(),
+    role: ev.role,
+    message: ev.message,
+    profile: profileOf(who.member),
+    contact: settings.contact,
+    update_url: settings.update_url,
+  };
 }
 
 export async function autoSessionReleaseCore(
