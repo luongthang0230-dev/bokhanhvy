@@ -8,7 +8,8 @@
 //  Admin (Bearer access_token admin):
 //    POST /api/auto/admin/spin/draw     body {}  -> admin quay thử KHÔNG GIỚI HẠN (bốc đúng tỉ lệ, không ghi lịch sử, không tính lượt / vé)
 //    POST /api/auto/admin/spin/config   body {} = đọc; {"spinDay":25,"openDays":0,"activeFrom":"2026-11-25","enabled":true} = đổi
-//    POST /api/auto/admin/spin/prizes   body {} = đọc; {"prizes":[{"id":1,"amount":5000,"percent":16.375},...]} = đặt lại số tiền / vàng + tỉ lệ (tổng phải = 100%)
+//    POST /api/auto/admin/spin/prizes   body {} = đọc; {"prizes":[...]} = chỉnh giải. Mỗi phần tử: {"id":1,"amount":5000,"percent":16.375} đổi số / tỉ lệ ·
+//         {"id":1,"kind":"gold"} đổi loại (discount|gold|none) · {"new":true,"kind":"gold","amount":70000,"percent":1.5} thêm ô · {"id":5,"delete":true} xoá ô. Tổng tỉ lệ các ô còn lại phải = 100%, 2-40 ô
 //    POST /api/auto/admin/spin/grant    body {"user":"abc","count":1,"note":"..."}   -> cấp vé quay thủ công
 //    POST /api/auto/admin/spin/results  body {"user":"abc"(tuỳ chọn),"limit":100}    -> lịch sử trúng thưởng
 //    POST /api/auto/admin/spin/claim    body {"id":123,"claimed":true}               -> đánh dấu đã trao thưởng
@@ -95,21 +96,50 @@ export async function handleSpin(
     } else if (op === "prizes") {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const list: any[] = [];
+      const KINDS = ["discount", "gold", "none"];
+      const num = (v: unknown, lo: number, hi: number) => {
+        const x = Math.trunc(Number(v));
+        return Number.isFinite(x) && x >= lo && x <= hi ? x : null;
+      };
       for (const it of Array.isArray(body["prizes"]) ? (body["prizes"] as unknown[]) : []) {
         if (!it || typeof it !== "object") continue;
         const o = it as Record<string, unknown>;
-        const id = Math.trunc(Number(o["id"]));
-        if (!Number.isFinite(id) || id < 1 || id > 99) return bad(400, "Số ô không hợp lệ.");
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const e: any = { id };
-        if ("amount" in o) {
-          const a = Math.trunc(Number(o["amount"]));
-          if (!Number.isFinite(a) || a < 1 || a > 1_000_000_000) return bad(400, `Số tiền / vàng của ô ${id} không hợp lệ.`);
-          e.amount = a;
+        const e: any = {};
+        if (o["new"] === true) {
+          // THÊM ô mới: {"new":true,"kind":"gold","amount":70000,"percent":1.5}
+          const kind = String(o["kind"] ?? "");
+          if (!KINDS.includes(kind)) return bad(400, "Loại ô mới không hợp lệ.");
+          e.new = true;
+          e.kind = kind;
+          if (kind !== "none") {
+            const a = num(o["amount"], 1, 1_000_000_000);
+            if (a === null) return bad(400, "Số tiền / vàng của ô mới không hợp lệ.");
+            e.amount = a;
+          }
+        } else {
+          const id = num(o["id"], 1, 32000);
+          if (id === null) return bad(400, "Số ô không hợp lệ.");
+          e.id = id;
+          if (o["delete"] === true) { // XOÁ ô
+            e.delete = true;
+            list.push(e);
+            continue;
+          }
+          if ("kind" in o) { // ĐỔI LOẠI ô (giảm giá <-> vàng <-> may mắn)
+            const kind = String(o["kind"] ?? "");
+            if (!KINDS.includes(kind)) return bad(400, `Loại của ô ${id} không hợp lệ.`);
+            e.kind = kind;
+          }
+          if ("amount" in o) {
+            const a = num(o["amount"], 1, 1_000_000_000);
+            if (a === null) return bad(400, `Số tiền / vàng của ô ${id} không hợp lệ.`);
+            e.amount = a;
+          }
         }
-        if ("percent" in o) {
+        if ("percent" in o || e.new) {
           const pc = Number(o["percent"]);
-          if (!Number.isFinite(pc) || pc <= 0 || pc > 100) return bad(400, `Tỉ lệ của ô ${id} không hợp lệ.`);
+          if (!Number.isFinite(pc) || pc <= 0 || pc > 100) return bad(400, "Tỉ lệ không hợp lệ (0 - 100).");
           e.percent = Math.round(pc * 1000) / 1000;
         }
         list.push(e);
