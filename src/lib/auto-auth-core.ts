@@ -39,7 +39,10 @@ export const AUTO_FEATURES = [
 /** Quyền "cộng thêm" (mặc định TẮT): có token trong mảng deny = được cấp. Khớp EXTRAS trong app/auth.py. */
 export const AUTO_EXTRAS = [
   { key: "grant_autosell", label: "VIP: Tự bán đồ + Né boss khi nhặt (tab Nhặt)" },
-  { key: "grant_boss", label: "Hiện tab Boss (bảng boss + Săn Boss)" },
+  { key: "grant_boss", label: "Hiện tab Boss (bảng boss) - tài khoản VIP luôn thấy tab" },
+  { key: "grant_boss_hunt", label: "Boss: dùng nút ⚔ Săn Boss" },
+  { key: "grant_boss_auto", label: "Boss: dùng Ưu tiên săn boss (tự động săn)" },
+  { key: "grant_boss_fly", label: "Boss: dùng nút ✈ Bay tới boss" },
 ] as const;
 const FEATURE_KEYS: string[] = [...AUTO_FEATURES.map((f) => f.key), ...AUTO_EXTRAS.map((f) => f.key)];
 
