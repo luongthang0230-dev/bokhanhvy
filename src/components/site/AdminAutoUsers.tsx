@@ -386,6 +386,9 @@ export function AdminAutoUsers() {
                     )}
                     {u.deny.includes("grant_autosell") && <> · VIP tự bán</>}
                     {u.deny.includes("grant_boss") && <> · Tab Boss</>}
+                    {u.deny.includes("grant_boss_hunt") && <> · Săn boss</>}
+                    {u.deny.includes("grant_boss_auto") && <> · Tự săn</>}
+                    {u.deny.includes("grant_boss_fly") && <> · Bay boss</>}
                   </p>
                 </div>
                 <Button
