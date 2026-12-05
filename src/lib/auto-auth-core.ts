@@ -43,6 +43,7 @@ export const AUTO_EXTRAS = [
   { key: "grant_boss_hunt", label: "Boss: dùng nút ⚔ Săn Boss" },
   { key: "grant_boss_auto", label: "Boss: dùng Ưu tiên săn boss (tự động săn)" },
   { key: "grant_boss_fly", label: "Boss: dùng nút ✈ Bay tới boss" },
+  { key: "grant_boss_kcd", label: "Boss: được dùng Khinh Công Đan đi săn boss (không cấp = luôn đi bằng Dịch Trạm)" },
 ] as const;
 const FEATURE_KEYS: string[] = [...AUTO_FEATURES.map((f) => f.key), ...AUTO_EXTRAS.map((f) => f.key)];
 
