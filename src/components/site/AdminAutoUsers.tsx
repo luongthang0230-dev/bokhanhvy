@@ -389,6 +389,7 @@ export function AdminAutoUsers() {
                     {u.deny.includes("grant_boss_hunt") && <> · Săn boss</>}
                     {u.deny.includes("grant_boss_auto") && <> · Tự săn</>}
                     {u.deny.includes("grant_boss_fly") && <> · Bay boss</>}
+                    {u.deny.includes("grant_boss_kcd") && <> · Boss KCĐ</>}
                   </p>
                 </div>
                 <Button
