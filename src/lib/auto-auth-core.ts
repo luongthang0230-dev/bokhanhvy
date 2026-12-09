@@ -45,7 +45,9 @@ export const AUTO_EXTRAS = [
   { key: "grant_boss_fly", label: "Boss: dùng nút ✈ Bay tới boss" },
   { key: "grant_boss_kcd", label: "Boss: được dùng Khinh Công Đan đi săn boss (không cấp = luôn đi bằng Dịch Trạm)" },
 ] as const;
-const FEATURE_KEYS: string[] = [...AUTO_FEATURES.map((f) => f.key), ...AUTO_EXTRAS.map((f) => f.key)];
+/** Mã quyền chỉ cấp từ app Admin (không hiện trên trang web, không có nhãn ở đây). Máy chủ chỉ cần GIỮ mã khi lưu. */
+const HIDDEN_KEYS: string[] = ["grant_p1"];
+const FEATURE_KEYS: string[] = [...AUTO_FEATURES.map((f) => f.key), ...AUTO_EXTRAS.map((f) => f.key), ...HIDDEN_KEYS];
 
 /**
  * GÓI (name tag): app admin gán gói cho thành viên bằng 1 MÃ nằm trong mảng `deny` (không có cột riêng).
