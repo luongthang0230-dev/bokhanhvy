@@ -149,6 +149,8 @@ export interface AutoSettings {
   update_url: string;
   /** Ảnh QR thanh toán (base64). Chỉ trả trong login + admin settings (ảnh nặng, không đưa vào me / status). Rỗng = ảnh mặc định. */
   pay_qr: string;
+  /** Bắt buộc cập nhật: app gửi "rev" nhỏ hơn số này bị dừng (0 = tắt). Admin bật / tắt trong app Admin (Quản lý thành viên). */
+  min_client_rev: number;
 }
 
 // Giới hạn kích thước cài đặt do admin lưu (quá giới hạn thì BÁO LỖI, không cắt ngầm: app so sánh từng ký tự để biết đã lưu đúng chưa).
@@ -284,7 +286,7 @@ export function autoSettingsClearCache() {
   _settingsMem.clear();
 }
 async function getSettingsCore(opts: { pricing?: boolean; qr?: boolean } = {}): Promise<AutoSettings> {
-  const keys = ["registration_open", "contact", "update_url"];
+  const keys = ["registration_open", "contact", "update_url", "min_client_rev"];
   if (opts.pricing) keys.push("pricing");
   if (opts.qr) keys.push("pay_qr");
   const nowMs = Date.now();
@@ -309,7 +311,20 @@ async function getSettingsCore(opts: { pricing?: boolean; qr?: boolean } = {}): 
     pricing: typeof g("pricing") === "string" ? (g("pricing") as string) : "",
     update_url: typeof g("update_url") === "string" ? (g("update_url") as string) : "",
     pay_qr: typeof g("pay_qr") === "string" ? (g("pay_qr") as string) : "",
+    min_client_rev:
+      typeof g("min_client_rev") === "number" && (g("min_client_rev") as number) > 0
+        ? Math.floor(g("min_client_rev") as number)
+        : 0,
   };
+}
+
+/** Mốc "rev" tối thiểu app phải gửi (0 = không bắt buộc cập nhật). Đọc từ bộ nhớ đệm cài đặt -> gần như không tốn lượt đọc Supabase. */
+export async function autoMinClientRev(): Promise<number> {
+  try {
+    return (await getSettingsCore()).min_client_rev;
+  } catch {
+    return 0; // lỗi đọc cài đặt: KHÔNG chặn ai
+  }
 }
 
 /** Đánh giá trạng thái dùng được của 1 tài khoản (giống hàm login_ex trong app/auth.py). */
@@ -1078,6 +1093,7 @@ export async function autoAdminSetSettingsCore(
     pricing?: string | undefined;
     update_url?: string | undefined;
     pay_qr?: string | undefined;
+    min_client_rev?: number | undefined;
   },
 ): Promise<Ok<{ settings: AutoSettings }> | Fail> {
   const check = await requireCallerIsAdmin(accessToken);
@@ -1105,6 +1121,10 @@ export async function autoAdminSetSettingsCore(
     if (patch.pay_qr.length > AUTO_PAY_QR_MAX)
       return { ok: false, error: "Ảnh QR quá lớn (tối đa khoảng 1 MB sau khi mã hoá base64)." };
     rows.push({ key: "pay_qr", value: patch.pay_qr, updated_at: at });
+  }
+  if (typeof patch.min_client_rev === "number" && Number.isFinite(patch.min_client_rev)) {
+    const n = Math.max(0, Math.min(1000, Math.floor(patch.min_client_rev)));
+    rows.push({ key: "min_client_rev", value: n, updated_at: at });
   }
   if (rows.length) {
     const { error } = await sb.from("auto_settings").upsert(rows);

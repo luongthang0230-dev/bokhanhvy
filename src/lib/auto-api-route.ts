@@ -26,7 +26,7 @@
 //   /api/auto/admin/password  { username, password }
 //   /api/auto/admin/delete    { username }
 //   /api/auto/admin/kick      { username }
-//   /api/auto/admin/settings  { registration_open?, contact?, pricing?, update_url?, pay_qr? }   (pricing / pay_qr là chuỗi lưu nguyên văn)
+//   /api/auto/admin/settings  { registration_open?, contact?, pricing?, update_url?, pay_qr?, min_client_rev? }   (pricing / pay_qr là chuỗi lưu nguyên văn)
 //   /api/auto/admin/import    { records: [...] }        (nhập users.json cũ của app, chạy 1 lần)
 //
 // Vòng quay nhân phẩm (chi tiết trong auto-spin-core.ts):
@@ -53,6 +53,7 @@ import {
   autoAdminDeleteCore,
   autoAdminKickCore,
   autoAdminSetSettingsCore,
+  autoMinClientRev,
   autoAdminImportCore,
   type AutoStatus,
   type LegacyRecord,
@@ -119,18 +120,14 @@ function clientIp(request: Request): string {
 
 /**
  * BẮT BUỘC CẬP NHẬT 1 LẦN. App mới (PC 0.5.38.14+, Android 0.2.63+) gửi kèm "rev": 1 trong session/acquire, session/check.
- * Biến môi trường AUTO_MIN_CLIENT_REV (mặc định 0 = TẮT). Đặt = 1 (rồi Redeploy) -> app cũ không có "rev" bị dừng:
+ * Công tắc: cài đặt "min_client_rev" (0 = TẮT), Admin bật / tắt bằng ô tick trong app Admin (Quản lý thành viên). Bật -> app cũ không có "rev" bị dừng:
  *   - đang chạy: session/check trả state "kicked" -> app cũ tự dừng auto, hiện màn khoá;
  *   - đăng nhập / bấm "Đăng nhập lại": session/acquire bị từ chối kèm lời nhắn cập nhật.
- * Các bản sau vẫn gửi rev 1 -> không bị ép nữa. Muốn ép lần sau: tăng CLIENT_REV trong app rồi đặt biến này = số mới.
+ * Các bản sau vẫn gửi rev 1 -> không bị ép nữa. Muốn ép lần sau: tăng CLIENT_REV trong app (Admin bật công tắc sẽ lưu đúng số đó).
  * Chỉ bật SAU KHI đã up bản mới lên GitHub (PC + Android), không thì người dùng không có bản để cập nhật.
  */
-function minClientRev(): number {
-  const n = Number(process.env["AUTO_MIN_CLIENT_REV"] ?? 0);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
-}
-function outdated(body: Record<string, unknown>): boolean {
-  const min = minClientRev();
+async function outdated(body: Record<string, unknown>): Promise<boolean> {
+  const min = await autoMinClientRev();
   return min > 0 && (Number(body["rev"]) || 0) < min;
 }
 function updateMsg(body: Record<string, unknown>): string {
@@ -182,11 +179,11 @@ export async function handleAutoApiRequest(request: Request): Promise<Response |
       case "me":
         return respond(await autoMeCore(token));
       case "session/acquire":
-        if (outdated(body)) return jsonResponse({ ok: false, code: "update_required", error: updateMsg(body) }, 200);
+        if (await outdated(body)) return jsonResponse({ ok: false, code: "update_required", error: updateMsg(body) }, 200);
         return respond(await autoSessionAcquireCore(token, deviceOf(body)));
       case "session/check":
         // app cũ chỉ hiểu "kicked" là lệnh dừng (lỗi khác bị coi là mất mạng thoáng qua và chạy tiếp)
-        if (outdated(body)) return jsonResponse({ ok: true, state: "kicked", code: "update_required", error: updateMsg(body) }, 200);
+        if (await outdated(body)) return jsonResponse({ ok: true, state: "kicked", code: "update_required", error: updateMsg(body) }, 200);
         return respond(await autoSessionCheckCore(token, deviceOf(body)));
       case "session/release":
         return respond(await autoSessionReleaseCore(token, deviceOf(body)));
@@ -247,6 +244,8 @@ export async function handleAutoApiRequest(request: Request): Promise<Response |
             update_url:
               typeof body["update_url"] === "string" ? (body["update_url"] as string) : undefined,
             pay_qr: typeof body["pay_qr"] === "string" ? (body["pay_qr"] as string) : undefined,
+            min_client_rev:
+              typeof body["min_client_rev"] === "number" ? (body["min_client_rev"] as number) : undefined,
           }),
         );
       case "admin/import":
