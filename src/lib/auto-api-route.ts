@@ -117,6 +117,28 @@ function clientIp(request: Request): string {
   return (xff.split(",")[0] ?? "").trim() || request.headers.get("x-real-ip") || "";
 }
 
+/**
+ * BẮT BUỘC CẬP NHẬT 1 LẦN. App mới (PC 0.5.38.14+, Android 0.2.63+) gửi kèm "rev": 1 trong session/acquire, session/check.
+ * Biến môi trường AUTO_MIN_CLIENT_REV (mặc định 0 = TẮT). Đặt = 1 (rồi Redeploy) -> app cũ không có "rev" bị dừng:
+ *   - đang chạy: session/check trả state "kicked" -> app cũ tự dừng auto, hiện màn khoá;
+ *   - đăng nhập / bấm "Đăng nhập lại": session/acquire bị từ chối kèm lời nhắn cập nhật.
+ * Các bản sau vẫn gửi rev 1 -> không bị ép nữa. Muốn ép lần sau: tăng CLIENT_REV trong app rồi đặt biến này = số mới.
+ * Chỉ bật SAU KHI đã up bản mới lên GitHub (PC + Android), không thì người dùng không có bản để cập nhật.
+ */
+function minClientRev(): number {
+  const n = Number(process.env["AUTO_MIN_CLIENT_REV"] ?? 0);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+function outdated(body: Record<string, unknown>): boolean {
+  const min = minClientRev();
+  return min > 0 && (Number(body["rev"]) || 0) < min;
+}
+function updateMsg(body: Record<string, unknown>): string {
+  return str(body["platform"]) === "android"
+    ? "Bản app đã cũ - bắt buộc cập nhật. Thoát hẳn app rồi mở lại: app sẽ tự hỏi tải bản mới, bấm 'Tải về' để cài."
+    : "Bản app đã cũ - bắt buộc cập nhật. Tắt hẳn app rồi mở lại để app tự cập nhật, sau đó đăng nhập lại.";
+}
+
 function deviceOf(body: Record<string, unknown>) {
   return { device: str(body["device"]), host: str(body["host"]), ver: str(body["ver"]), platform: str(body["platform"]) };
 }
@@ -160,8 +182,11 @@ export async function handleAutoApiRequest(request: Request): Promise<Response |
       case "me":
         return respond(await autoMeCore(token));
       case "session/acquire":
+        if (outdated(body)) return jsonResponse({ ok: false, code: "update_required", error: updateMsg(body) }, 200);
         return respond(await autoSessionAcquireCore(token, deviceOf(body)));
       case "session/check":
+        // app cũ chỉ hiểu "kicked" là lệnh dừng (lỗi khác bị coi là mất mạng thoáng qua và chạy tiếp)
+        if (outdated(body)) return jsonResponse({ ok: true, state: "kicked", code: "update_required", error: updateMsg(body) }, 200);
         return respond(await autoSessionCheckCore(token, deviceOf(body)));
       case "session/release":
         return respond(await autoSessionReleaseCore(token, deviceOf(body)));
