@@ -67,6 +67,17 @@ const CORS_HEADERS: Record<string, string> = {
   "access-control-allow-headers": "content-type, authorization",
 };
 
+/** Tuỳ chọn (app mới gửi): dấu vân tay bảng giá / ảnh QR app đang giữ -> trùng thì máy chủ khỏi gửi lại. App cũ không gửi = như trước. */
+function haveOf(body: Record<string, unknown>): { pricing?: string; pay_qr?: string } {
+  const h = body["have"];
+  if (!h || typeof h !== "object" || Array.isArray(h)) return {};
+  const o = h as Record<string, unknown>;
+  const out: { pricing?: string; pay_qr?: string } = {};
+  if (typeof o["pricing"] === "string") out.pricing = o["pricing"];
+  if (typeof o["pay_qr"] === "string") out.pay_qr = o["pay_qr"];
+  return out;
+}
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -140,7 +151,9 @@ export async function handleAutoApiRequest(request: Request): Promise<Response |
           ),
         );
       case "login":
-        return respond(await autoLoginCore(str(body["username"]), str(body["password"])));
+        return respond(
+          await autoLoginCore(str(body["username"]), str(body["password"]), haveOf(body)),
+        );
       case "refresh":
         return respond(await autoRefreshCore(str(body["refresh_token"])));
 
@@ -153,7 +166,7 @@ export async function handleAutoApiRequest(request: Request): Promise<Response |
       case "session/release":
         return respond(await autoSessionReleaseCore(token, deviceOf(body)));
       case "quiz/get":
-        return respond(await autoQuizGetCore(token));
+        return respond(await autoQuizGetCore(token, str(body["have"])));
       case "quiz/submit":
         return respond(await autoQuizSubmitCore(token, body["entries"]));
 

@@ -169,6 +169,10 @@ export type AutoLoginResult =
       pricing: string;
       update_url: string;
       pay_qr: string;
+      pricing_hash: string;
+      pay_qr_hash: string;
+      pricing_same?: true;
+      pay_qr_same?: true;
     }>
   | Fail;
 
@@ -183,6 +187,38 @@ async function db() {
   // Các bảng auto_* chưa có trong types.ts (file sinh tự động) nên dùng client không gắn kiểu.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   return supabaseAdmin as any;
+}
+
+/**
+ * Token đăng nhập -> id người dùng Supabase Auth; null nếu token sai / hết hạn.
+ * Ưu tiên getClaims(): dự án dùng khoá ký bất đối xứng (ES256) nên chữ ký được kiểm NGAY TRÊN MÁY CHỦ bằng khoá công khai
+ * (JWKS, thư viện tự nhớ đệm) -> KHÔNG tốn 1 lượt gọi /auth/v1/user tới Supabase cho mỗi request (giảm egress + log).
+ * Lỗi / thư viện cũ / khoá kiểu khác -> quay về getUser() như trước (an toàn, chỉ tốn thêm 1 lượt gọi).
+ * Thành viên bị xoá / khoá vẫn bị chặn vì nơi gọi luôn đọc lại auto_members + kiểm tra trạng thái.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function tokenUserId(sb: any, accessToken: string): Promise<string | null> {
+  if (!accessToken) return null;
+  try {
+    if (typeof sb.auth.getClaims === "function") {
+      const { data, error } = await sb.auth.getClaims(accessToken);
+      const sub = data?.claims?.sub;
+      if (!error && typeof sub === "string" && sub) return sub;
+    }
+  } catch {
+    /* quay về getUser */
+  }
+  const { data: ud, error } = await sb.auth.getUser(accessToken);
+  return !error && ud?.user?.id ? (ud.user.id as string) : null;
+}
+
+/** Cột auto_members cần cho thành viên đã đăng nhập (không kéo cột mã băm cũ). */
+const MEMBER_COLS = "id,user_id,username,status,expires_at,max_accs,deny,created_at,last_login_at";
+
+/** Dấu vân tay ngắn của 1 chuỗi cài đặt (bảng giá / ảnh QR) để app biết đã có bản mới nhất chưa. */
+async function shortHash(s: string): Promise<string> {
+  const { createHash } = await import("node:crypto");
+  return createHash("sha256").update(s, "utf8").digest("hex").slice(0, 16);
 }
 
 function usernameToEmail(username: string): string {
@@ -460,9 +496,39 @@ export async function autoRegisterCore(
   return { ok: true, message: `Đăng ký thành công! Bạn được dùng thử ${AUTO_TRIAL_DAYS} ngày.` };
 }
 
+/**
+ * Bảng giá + ảnh QR kèm dấu vân tay (pricing_hash / pay_qr_hash). App MỚI gửi `have` = vân tay nó đang giữ: trùng thì
+ * trường đó trả "" kèm pricing_same / pay_qr_same = true (app giữ bản cũ của nó). App cũ không gửi `have` -> nhận đủ như trước.
+ */
+async function loginExtras(
+  s: AutoSettings,
+  have: { pricing?: string; pay_qr?: string },
+): Promise<{
+  pricing: string;
+  pay_qr: string;
+  pricing_hash: string;
+  pay_qr_hash: string;
+  pricing_same?: true;
+  pay_qr_same?: true;
+}> {
+  const ph = await shortHash(s.pricing);
+  const qh = await shortHash(s.pay_qr);
+  const pSame = !!have.pricing && have.pricing === ph;
+  const qSame = !!have.pay_qr && have.pay_qr === qh;
+  return {
+    pricing: pSame ? "" : s.pricing,
+    pay_qr: qSame ? "" : s.pay_qr,
+    pricing_hash: ph,
+    pay_qr_hash: qh,
+    ...(pSame ? { pricing_same: true as const } : {}),
+    ...(qSame ? { pay_qr_same: true as const } : {}),
+  };
+}
+
 export async function autoLoginCore(
   usernameRaw: string,
   password: string,
+  have: { pricing?: string; pay_qr?: string } = {},
 ): Promise<AutoLoginResult> {
   const username = normUser(usernameRaw);
   const bad: Fail = { ok: false, error: "Sai tài khoản hoặc mật khẩu." };
@@ -504,6 +570,7 @@ export async function autoLoginCore(
 
   const settings = await getSettingsCore({ pricing: true, qr: true });
   const ev = evaluate(m, settings.contact);
+  const extras = await loginExtras(settings, have);
   if (ev.role !== "member") {
     // Bị chặn (hết hạn / vô hiệu hóa / chờ kích hoạt): trả lý do, KHÔNG phát token.
     return {
@@ -512,9 +579,8 @@ export async function autoLoginCore(
       message: ev.message,
       server_time: nowS(),
       contact: settings.contact,
-      pricing: settings.pricing,
       update_url: settings.update_url,
-      pay_qr: settings.pay_qr,
+      ...extras,
     };
   }
   await sb.from("auto_members").update({ last_login_at: new Date().toISOString() }).eq("id", m.id);
@@ -527,9 +593,8 @@ export async function autoLoginCore(
     profile: profileOf(m),
     server_time: nowS(),
     contact: settings.contact,
-    pricing: settings.pricing,
     update_url: settings.update_url,
-    pay_qr: settings.pay_qr,
+    ...extras,
   };
 }
 
@@ -559,13 +624,13 @@ export async function autoRefreshCore(refreshToken: string): Promise<AutoTokenRe
 async function requireMember(accessToken: string): Promise<Ok<{ member: MemberDb }> | Fail> {
   if (!accessToken) return { ok: false, error: "Thiếu access token.", code: "auth" };
   const sb = await db();
-  const { data: ud, error } = await sb.auth.getUser(accessToken);
-  if (error || !ud?.user)
+  const uid = await tokenUserId(sb, accessToken);
+  if (!uid)
     return { ok: false, error: "Phiên đăng nhập không hợp lệ hoặc đã hết hạn.", code: "auth" };
   const { data: m } = await sb
     .from("auto_members")
-    .select("*")
-    .eq("user_id", ud.user.id)
+    .select(MEMBER_COLS)
+    .eq("user_id", uid)
     .maybeSingle();
   if (!m)
     return { ok: false, error: "Tài khoản không còn trong danh sách thành viên.", code: "auth" };
@@ -1116,31 +1181,57 @@ async function requireMemberOrAdmin(accessToken: string): Promise<{ ok: true } |
   return requireCallerIsAdmin(accessToken);
 }
 
-// Kho đáp án có thể rất lớn và app tải về định kỳ (quiz/get) -> nhớ trong bộ nhớ 5 phút cho quiz/get. quiz/submit LUÔN đọc mới từ DB (tránh ghi đè mất đáp án của người khác).
-let _quizMem: { at: number; v: Record<string, string> } | null = null;
+// Kho đáp án có thể rất lớn và app tải về định kỳ (quiz/get) -> nhớ trong bộ nhớ 5 phút cho quiz/get.
+// `h` = dấu vân tay của bản đang nhớ: app MỚI gửi lại (have) -> trùng thì chỉ trả {same:true}, khỏi gửi cả kho.
+let _quizMem: { at: number; v: Record<string, string>; h: string } | null = null;
 const QUIZ_MEM_TTL_MS = 300000;
+const quizFresh = () => !!_quizMem && Date.now() - _quizMem.at < QUIZ_MEM_TTL_MS;
+async function setQuizMem(v: Record<string, string>, at = Date.now()) {
+  _quizMem = { at, v, h: await shortHash(JSON.stringify(v)) };
+}
 async function readQuizBank(fresh = true): Promise<Record<string, string>> {
-  if (!fresh && _quizMem && Date.now() - _quizMem.at < QUIZ_MEM_TTL_MS) return _quizMem.v;
+  if (!fresh && _quizMem && quizFresh()) return _quizMem.v;
   const sb = await db();
   const { data } = await sb.from("auto_settings").select("value").eq("key", "quiz_bank").maybeSingle();
   const v = (data as { value?: unknown } | null)?.value;
+  const out: Record<string, string> = {};
   if (v && typeof v === "object" && !Array.isArray(v)) {
-    const out: Record<string, string> = {};
     for (const [k, a] of Object.entries(v as Record<string, unknown>)) if (typeof a === "string") out[k] = a;
-    _quizMem = { at: Date.now(), v: out };
-    return out;
   }
-  _quizMem = { at: Date.now(), v: {} };
-  return {};
+  await setQuizMem(out);
+  return out;
 }
 
 export async function autoQuizGetCore(
   accessToken: string,
-): Promise<Ok<{ bank: Record<string, string>; count: number }> | Fail> {
+  have = "",
+): Promise<
+  | Ok<{ bank: Record<string, string>; count: number; hash: string; same?: true }>
+  | Fail
+> {
   const who = await requireMemberOrAdmin(accessToken);
   if (!who.ok) return who;
   const bank = await readQuizBank(false);
-  return { ok: true, bank, count: Object.keys(bank).length };
+  const hash = _quizMem?.h ?? "";
+  const count = Object.keys(bank).length;
+  // App mới đã có đúng bản này -> không gửi lại cả kho (app cũ không gửi `have` -> luôn nhận đủ như trước).
+  if (have && hash && have === hash) return { ok: true, same: true, bank: {}, count, hash };
+  return { ok: true, bank, count, hash };
+}
+
+/** Lọc + chuẩn hoá các câu app gửi lên (tối đa 300 câu / lần). */
+function cleanQuizEntries(entries: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  let n = 0;
+  for (const [q, a] of Object.entries(entries)) {
+    if (++n > 300) break; // mỗi lần gửi tối đa 300 câu
+    if (typeof a !== "string") continue;
+    const kq = q.trim().slice(0, 300);
+    const ka = a.trim().slice(0, 200);
+    if (kq.length < 4 || !ka) continue;
+    out[kq] = ka; // đáp án do game xác nhận sau khi trả lời -> bản mới nhất là bản đúng
+  }
+  return out;
 }
 
 export async function autoQuizSubmitCore(
@@ -1151,27 +1242,50 @@ export async function autoQuizSubmitCore(
   if (!who.ok) return who;
   if (!entries || typeof entries !== "object" || Array.isArray(entries))
     return { ok: false, error: "Dữ liệu không hợp lệ." };
+  const want = cleanQuizEntries(entries as Record<string, unknown>);
+
+  // 1) Bản nhớ còn mới cho thấy mọi câu đều đã có đúng đáp án -> không cần đụng DB.
+  if (_quizMem && quizFresh()) {
+    const mem = _quizMem.v;
+    for (const k of Object.keys(want)) if (mem[k] === want[k]) delete want[k];
+    if (!Object.keys(want).length) return { ok: true, added: 0, count: Object.keys(mem).length };
+  }
+  if (!Object.keys(want).length) return { ok: true, added: 0, count: _quizMem ? Object.keys(_quizMem.v).length : 0 };
+
+  // 2) Gộp NGUYÊN TỬ ngay trong DB (hàm auto_quiz_merge): không phải tải cả kho về rồi ghi đè -> không mất đáp án
+  //    khi 2 máy gửi cùng lúc, và không tốn băng thông đọc kho. Hàm chưa được tạo trong DB -> quay về cách cũ bên dưới.
+  const sb = await db();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const { data: rpc, error: rpcErr } = await (sb as any).rpc("auto_quiz_merge", {
+    p_entries: want,
+    p_max: QUIZ_MAX_ENTRIES,
+  });
+  if (!rpcErr && rpc && typeof rpc === "object") {
+    const added = Number((rpc as { added?: unknown }).added) || 0;
+    const count = Number((rpc as { count?: unknown }).count) || 0;
+    if (added && _quizMem) {
+      // Vá bản nhớ (giữ nguyên mốc hết hạn) để quiz/get trên máy chủ này thấy ngay câu mới.
+      const v = { ..._quizMem.v, ...want };
+      await setQuizMem(v, _quizMem.at);
+    }
+    return { ok: true, added, count };
+  }
+
+  // Cách cũ (dự phòng): đọc mới cả kho, gộp, ghi lại.
   const bank = await readQuizBank();
   let added = 0;
-  let n = 0;
-  for (const [q, a] of Object.entries(entries as Record<string, unknown>)) {
-    if (++n > 300) break; // mỗi lần gửi tối đa 300 câu
-    if (typeof a !== "string") continue;
-    const kq = q.trim().slice(0, 300);
-    const ka = a.trim().slice(0, 200);
-    if (kq.length < 4 || !ka) continue;
+  for (const [kq, ka] of Object.entries(want)) {
     if (bank[kq] === ka) continue;
     if (!(kq in bank) && Object.keys(bank).length >= QUIZ_MAX_ENTRIES) continue;
-    bank[kq] = ka; // đáp án do game xác nhận sau khi trả lời -> bản mới nhất là bản đúng
+    bank[kq] = ka;
     added++;
   }
   if (added) {
-    const sb = await db();
     const { error } = await sb
       .from("auto_settings")
       .upsert([{ key: "quiz_bank", value: bank, updated_at: new Date().toISOString() }]);
     if (error) return { ok: false, error: error.message };
-    _quizMem = { at: Date.now(), v: bank };
+    await setQuizMem(bank);
   }
   return { ok: true, added, count: Object.keys(bank).length };
 }
