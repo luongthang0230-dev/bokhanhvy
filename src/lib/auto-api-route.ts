@@ -26,7 +26,7 @@
 //   /api/auto/admin/password  { username, password }
 //   /api/auto/admin/delete    { username }
 //   /api/auto/admin/kick      { username }
-//   /api/auto/admin/settings  { registration_open?, contact?, pricing?, update_url?, pay_qr?, min_client_rev? }   (pricing / pay_qr là chuỗi lưu nguyên văn)
+//   /api/auto/admin/settings  { registration_open?, contact?, pricing?, update_url?, pay_qr?, server_closed?, server_closed_message? }   (pricing / pay_qr là chuỗi lưu nguyên văn)
 //   /api/auto/admin/import    { records: [...] }        (nhập users.json cũ của app, chạy 1 lần)
 //
 // Vòng quay nhân phẩm (chi tiết trong auto-spin-core.ts):
@@ -53,7 +53,6 @@ import {
   autoAdminDeleteCore,
   autoAdminKickCore,
   autoAdminSetSettingsCore,
-  autoMinClientRev,
   autoAdminImportCore,
   type AutoStatus,
   type LegacyRecord,
@@ -67,17 +66,6 @@ const CORS_HEADERS: Record<string, string> = {
   "access-control-allow-methods": "POST, OPTIONS",
   "access-control-allow-headers": "content-type, authorization",
 };
-
-/** Tuỳ chọn (app mới gửi): dấu vân tay bảng giá / ảnh QR app đang giữ -> trùng thì máy chủ khỏi gửi lại. App cũ không gửi = như trước. */
-function haveOf(body: Record<string, unknown>): { pricing?: string; pay_qr?: string } {
-  const h = body["have"];
-  if (!h || typeof h !== "object" || Array.isArray(h)) return {};
-  const o = h as Record<string, unknown>;
-  const out: { pricing?: string; pay_qr?: string } = {};
-  if (typeof o["pricing"] === "string") out.pricing = o["pricing"];
-  if (typeof o["pay_qr"] === "string") out.pay_qr = o["pay_qr"];
-  return out;
-}
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -118,24 +106,6 @@ function clientIp(request: Request): string {
   return (xff.split(",")[0] ?? "").trim() || request.headers.get("x-real-ip") || "";
 }
 
-/**
- * BẮT BUỘC CẬP NHẬT 1 LẦN. App mới (PC 0.5.38.14+, Android 0.2.63+) gửi kèm "rev": 1 trong session/acquire, session/check.
- * Công tắc: cài đặt "min_client_rev" (0 = TẮT), Admin bật / tắt bằng ô tick trong app Admin (Quản lý thành viên). Bật -> app cũ không có "rev" bị dừng:
- *   - đang chạy: session/check trả state "kicked" -> app cũ tự dừng auto, hiện màn khoá;
- *   - đăng nhập / bấm "Đăng nhập lại": session/acquire bị từ chối kèm lời nhắn cập nhật.
- * Các bản sau vẫn gửi rev 1 -> không bị ép nữa. Muốn ép lần sau: tăng CLIENT_REV trong app (Admin bật công tắc sẽ lưu đúng số đó).
- * Chỉ bật SAU KHI đã up bản mới lên GitHub (PC + Android), không thì người dùng không có bản để cập nhật.
- */
-async function outdated(body: Record<string, unknown>): Promise<boolean> {
-  const min = await autoMinClientRev();
-  return min > 0 && (Number(body["rev"]) || 0) < min;
-}
-function updateMsg(body: Record<string, unknown>): string {
-  return str(body["platform"]) === "android"
-    ? "Bản app đã cũ - bắt buộc cập nhật. Thoát hẳn app rồi mở lại: app sẽ tự hỏi tải bản mới, bấm 'Tải về' để cài."
-    : "Bản app đã cũ - bắt buộc cập nhật. Tắt hẳn app rồi mở lại để app tự cập nhật, sau đó đăng nhập lại.";
-}
-
 function deviceOf(body: Record<string, unknown>) {
   return { device: str(body["device"]), host: str(body["host"]), ver: str(body["ver"]), platform: str(body["platform"]) };
 }
@@ -170,25 +140,20 @@ export async function handleAutoApiRequest(request: Request): Promise<Response |
           ),
         );
       case "login":
-        return respond(
-          await autoLoginCore(str(body["username"]), str(body["password"]), haveOf(body)),
-        );
+        return respond(await autoLoginCore(str(body["username"]), str(body["password"])));
       case "refresh":
         return respond(await autoRefreshCore(str(body["refresh_token"])));
 
       case "me":
         return respond(await autoMeCore(token));
       case "session/acquire":
-        if (await outdated(body)) return jsonResponse({ ok: false, code: "update_required", error: updateMsg(body) }, 200);
         return respond(await autoSessionAcquireCore(token, deviceOf(body)));
       case "session/check":
-        // app cũ chỉ hiểu "kicked" là lệnh dừng (lỗi khác bị coi là mất mạng thoáng qua và chạy tiếp)
-        if (await outdated(body)) return jsonResponse({ ok: true, state: "kicked", code: "update_required", error: updateMsg(body) }, 200);
         return respond(await autoSessionCheckCore(token, deviceOf(body)));
       case "session/release":
         return respond(await autoSessionReleaseCore(token, deviceOf(body)));
       case "quiz/get":
-        return respond(await autoQuizGetCore(token, str(body["have"])));
+        return respond(await autoQuizGetCore(token));
       case "quiz/submit":
         return respond(await autoQuizSubmitCore(token, body["entries"]));
 
@@ -244,8 +209,14 @@ export async function handleAutoApiRequest(request: Request): Promise<Response |
             update_url:
               typeof body["update_url"] === "string" ? (body["update_url"] as string) : undefined,
             pay_qr: typeof body["pay_qr"] === "string" ? (body["pay_qr"] as string) : undefined,
-            min_client_rev:
-              typeof body["min_client_rev"] === "number" ? (body["min_client_rev"] as number) : undefined,
+            server_closed:
+              typeof body["server_closed"] === "boolean"
+                ? (body["server_closed"] as boolean)
+                : undefined,
+            server_closed_message:
+              typeof body["server_closed_message"] === "string"
+                ? (body["server_closed_message"] as string)
+                : undefined,
           }),
         );
       case "admin/import":

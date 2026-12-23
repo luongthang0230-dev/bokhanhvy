@@ -39,15 +39,13 @@ export const AUTO_FEATURES = [
 /** Quyền "cộng thêm" (mặc định TẮT): có token trong mảng deny = được cấp. Khớp EXTRAS trong app/auth.py. */
 export const AUTO_EXTRAS = [
   { key: "grant_autosell", label: "VIP: Tự bán đồ + Né boss khi nhặt (tab Nhặt)" },
-  { key: "grant_boss", label: "Hiện tab Boss (bảng boss) - tài khoản VIP luôn thấy tab" },
+  { key: "grant_boss", label: "Hiện tab Boss (bảng boss) - ẩn với mọi tài khoản, chỉ hiện khi Admin tick" },
   { key: "grant_boss_hunt", label: "Boss: dùng nút ⚔ Săn Boss" },
   { key: "grant_boss_auto", label: "Boss: dùng Ưu tiên săn boss (tự động săn)" },
   { key: "grant_boss_fly", label: "Boss: dùng nút ✈ Bay tới boss" },
   { key: "grant_boss_kcd", label: "Boss: được dùng Khinh Công Đan đi săn boss (không cấp = luôn đi bằng Dịch Trạm)" },
 ] as const;
-/** Mã quyền chỉ cấp từ app Admin (không hiện trên trang web, không có nhãn ở đây). Máy chủ chỉ cần GIỮ mã khi lưu. */
-const HIDDEN_KEYS: string[] = ["grant_p1"];
-const FEATURE_KEYS: string[] = [...AUTO_FEATURES.map((f) => f.key), ...AUTO_EXTRAS.map((f) => f.key), ...HIDDEN_KEYS];
+const FEATURE_KEYS: string[] = [...AUTO_FEATURES.map((f) => f.key), ...AUTO_EXTRAS.map((f) => f.key)];
 
 /**
  * GÓI (name tag): app admin gán gói cho thành viên bằng 1 MÃ nằm trong mảng `deny` (không có cột riêng).
@@ -88,7 +86,11 @@ export type AutoStatus = "trial" | "active" | "disabled" | "pending";
 const STATUSES: string[] = ["trial", "active", "disabled", "pending"];
 
 /** Kết quả đánh giá 1 tài khoản: "member" = được dùng; còn lại = bị chặn kèm lý do. */
-export type AutoRole = "member" | "disabled" | "pending" | "trial_expired" | "expired";
+export type AutoRole = "member" | "disabled" | "pending" | "trial_expired" | "expired" | "server_closed";
+
+/** Lời chào khi Admin bật "Ngừng hoạt động server" mà không đặt lời nhắn riêng. */
+export const AUTO_SERVER_CLOSED_DEFAULT_MSG =
+  "Sever đã ngừng hoạt động, cảm ơn bạn đã ủng hộ suốt thời gian qua. Xin cảm ơn và tạm biệt!";
 
 export interface AutoProfile {
   status: AutoStatus;
@@ -149,8 +151,11 @@ export interface AutoSettings {
   update_url: string;
   /** Ảnh QR thanh toán (base64). Chỉ trả trong login + admin settings (ảnh nặng, không đưa vào me / status). Rỗng = ảnh mặc định. */
   pay_qr: string;
-  /** Bắt buộc cập nhật: app gửi "rev" nhỏ hơn số này bị dừng (0 = tắt). Admin bật / tắt trong app Admin (Quản lý thành viên). */
-  min_client_rev: number;
+  /** Admin bật = chặn MỌI lượt đăng nhập thành viên (không phát token), chỉ trả role server_closed + message.
+      Không ảnh hưởng admin app (đăng nhập cục bộ, không gọi API này). */
+  server_closed: boolean;
+  /** Lời nhắn hiện cho thành viên khi server_closed bật; rỗng = dùng AUTO_SERVER_CLOSED_DEFAULT_MSG. */
+  server_closed_message: string;
 }
 
 // Giới hạn kích thước cài đặt do admin lưu (quá giới hạn thì BÁO LỖI, không cắt ngầm: app so sánh từng ký tự để biết đã lưu đúng chưa).
@@ -173,10 +178,6 @@ export type AutoLoginResult =
       pricing: string;
       update_url: string;
       pay_qr: string;
-      pricing_hash: string;
-      pay_qr_hash: string;
-      pricing_same?: true;
-      pay_qr_same?: true;
     }>
   | Fail;
 
@@ -191,38 +192,6 @@ async function db() {
   // Các bảng auto_* chưa có trong types.ts (file sinh tự động) nên dùng client không gắn kiểu.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   return supabaseAdmin as any;
-}
-
-/**
- * Token đăng nhập -> id người dùng Supabase Auth; null nếu token sai / hết hạn.
- * Ưu tiên getClaims(): dự án dùng khoá ký bất đối xứng (ES256) nên chữ ký được kiểm NGAY TRÊN MÁY CHỦ bằng khoá công khai
- * (JWKS, thư viện tự nhớ đệm) -> KHÔNG tốn 1 lượt gọi /auth/v1/user tới Supabase cho mỗi request (giảm egress + log).
- * Lỗi / thư viện cũ / khoá kiểu khác -> quay về getUser() như trước (an toàn, chỉ tốn thêm 1 lượt gọi).
- * Thành viên bị xoá / khoá vẫn bị chặn vì nơi gọi luôn đọc lại auto_members + kiểm tra trạng thái.
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function tokenUserId(sb: any, accessToken: string): Promise<string | null> {
-  if (!accessToken) return null;
-  try {
-    if (typeof sb.auth.getClaims === "function") {
-      const { data, error } = await sb.auth.getClaims(accessToken);
-      const sub = data?.claims?.sub;
-      if (!error && typeof sub === "string" && sub) return sub;
-    }
-  } catch {
-    /* quay về getUser */
-  }
-  const { data: ud, error } = await sb.auth.getUser(accessToken);
-  return !error && ud?.user?.id ? (ud.user.id as string) : null;
-}
-
-/** Cột auto_members cần cho thành viên đã đăng nhập (không kéo cột mã băm cũ). */
-const MEMBER_COLS = "id,user_id,username,status,expires_at,max_accs,deny,created_at,last_login_at";
-
-/** Dấu vân tay ngắn của 1 chuỗi cài đặt (bảng giá / ảnh QR) để app biết đã có bản mới nhất chưa. */
-async function shortHash(s: string): Promise<string> {
-  const { createHash } = await import("node:crypto");
-  return createHash("sha256").update(s, "utf8").digest("hex").slice(0, 16);
 }
 
 function usernameToEmail(username: string): string {
@@ -286,7 +255,7 @@ export function autoSettingsClearCache() {
   _settingsMem.clear();
 }
 async function getSettingsCore(opts: { pricing?: boolean; qr?: boolean } = {}): Promise<AutoSettings> {
-  const keys = ["registration_open", "contact", "update_url", "min_client_rev"];
+  const keys = ["registration_open", "contact", "update_url", "server_closed", "server_closed_message"];
   if (opts.pricing) keys.push("pricing");
   if (opts.qr) keys.push("pay_qr");
   const nowMs = Date.now();
@@ -311,20 +280,10 @@ async function getSettingsCore(opts: { pricing?: boolean; qr?: boolean } = {}): 
     pricing: typeof g("pricing") === "string" ? (g("pricing") as string) : "",
     update_url: typeof g("update_url") === "string" ? (g("update_url") as string) : "",
     pay_qr: typeof g("pay_qr") === "string" ? (g("pay_qr") as string) : "",
-    min_client_rev:
-      typeof g("min_client_rev") === "number" && (g("min_client_rev") as number) > 0
-        ? Math.floor(g("min_client_rev") as number)
-        : 0,
+    server_closed: g("server_closed") === true,
+    server_closed_message:
+      typeof g("server_closed_message") === "string" ? (g("server_closed_message") as string) : "",
   };
-}
-
-/** Mốc "rev" tối thiểu app phải gửi (0 = không bắt buộc cập nhật). Đọc từ bộ nhớ đệm cài đặt -> gần như không tốn lượt đọc Supabase. */
-export async function autoMinClientRev(): Promise<number> {
-  try {
-    return (await getSettingsCore()).min_client_rev;
-  } catch {
-    return 0; // lỗi đọc cài đặt: KHÔNG chặn ai
-  }
 }
 
 /** Đánh giá trạng thái dùng được của 1 tài khoản (giống hàm login_ex trong app/auth.py). */
@@ -513,43 +472,29 @@ export async function autoRegisterCore(
   return { ok: true, message: `Đăng ký thành công! Bạn được dùng thử ${AUTO_TRIAL_DAYS} ngày.` };
 }
 
-/**
- * Bảng giá + ảnh QR kèm dấu vân tay (pricing_hash / pay_qr_hash). App MỚI gửi `have` = vân tay nó đang giữ: trùng thì
- * trường đó trả "" kèm pricing_same / pay_qr_same = true (app giữ bản cũ của nó). App cũ không gửi `have` -> nhận đủ như trước.
- */
-async function loginExtras(
-  s: AutoSettings,
-  have: { pricing?: string; pay_qr?: string },
-): Promise<{
-  pricing: string;
-  pay_qr: string;
-  pricing_hash: string;
-  pay_qr_hash: string;
-  pricing_same?: true;
-  pay_qr_same?: true;
-}> {
-  const ph = await shortHash(s.pricing);
-  const qh = await shortHash(s.pay_qr);
-  const pSame = !!have.pricing && have.pricing === ph;
-  const qSame = !!have.pay_qr && have.pay_qr === qh;
-  return {
-    pricing: pSame ? "" : s.pricing,
-    pay_qr: qSame ? "" : s.pay_qr,
-    pricing_hash: ph,
-    pay_qr_hash: qh,
-    ...(pSame ? { pricing_same: true as const } : {}),
-    ...(qSame ? { pay_qr_same: true as const } : {}),
-  };
-}
-
 export async function autoLoginCore(
   usernameRaw: string,
   password: string,
-  have: { pricing?: string; pay_qr?: string } = {},
 ): Promise<AutoLoginResult> {
   const username = normUser(usernameRaw);
   const bad: Fail = { ok: false, error: "Sai tài khoản hoặc mật khẩu." };
   if (!AUTO_USERNAME_RE.test(username) || !password) return bad;
+
+  // Admin bật "Ngừng hoạt động server": chặn MỌI lượt đăng nhập thành viên ngay từ đây (không phát
+  // token, không cần tra cứu / xác thực tài khoản) - trả role server_closed kèm lời nhắn.
+  const preSettings = await getSettingsCore({ pricing: true, qr: true });
+  if (preSettings.server_closed) {
+    return {
+      ok: true,
+      role: "server_closed",
+      message: preSettings.server_closed_message || AUTO_SERVER_CLOSED_DEFAULT_MSG,
+      server_time: nowS(),
+      contact: preSettings.contact,
+      pricing: preSettings.pricing,
+      update_url: preSettings.update_url,
+      pay_qr: preSettings.pay_qr,
+    };
+  }
 
   const sb = await db();
   let m = await findMember(username);
@@ -585,9 +530,8 @@ export async function autoLoginCore(
     return { ok: false, error: /nhanh|quá/i.test(msg) ? msg : bad.error };
   }
 
-  const settings = await getSettingsCore({ pricing: true, qr: true });
+  const settings = preSettings;
   const ev = evaluate(m, settings.contact);
-  const extras = await loginExtras(settings, have);
   if (ev.role !== "member") {
     // Bị chặn (hết hạn / vô hiệu hóa / chờ kích hoạt): trả lý do, KHÔNG phát token.
     return {
@@ -596,8 +540,9 @@ export async function autoLoginCore(
       message: ev.message,
       server_time: nowS(),
       contact: settings.contact,
+      pricing: settings.pricing,
       update_url: settings.update_url,
-      ...extras,
+      pay_qr: settings.pay_qr,
     };
   }
   await sb.from("auto_members").update({ last_login_at: new Date().toISOString() }).eq("id", m.id);
@@ -610,8 +555,9 @@ export async function autoLoginCore(
     profile: profileOf(m),
     server_time: nowS(),
     contact: settings.contact,
+    pricing: settings.pricing,
     update_url: settings.update_url,
-    ...extras,
+    pay_qr: settings.pay_qr,
   };
 }
 
@@ -641,13 +587,13 @@ export async function autoRefreshCore(refreshToken: string): Promise<AutoTokenRe
 async function requireMember(accessToken: string): Promise<Ok<{ member: MemberDb }> | Fail> {
   if (!accessToken) return { ok: false, error: "Thiếu access token.", code: "auth" };
   const sb = await db();
-  const uid = await tokenUserId(sb, accessToken);
-  if (!uid)
+  const { data: ud, error } = await sb.auth.getUser(accessToken);
+  if (error || !ud?.user)
     return { ok: false, error: "Phiên đăng nhập không hợp lệ hoặc đã hết hạn.", code: "auth" };
   const { data: m } = await sb
     .from("auto_members")
-    .select(MEMBER_COLS)
-    .eq("user_id", uid)
+    .select("*")
+    .eq("user_id", ud.user.id)
     .maybeSingle();
   if (!m)
     return { ok: false, error: "Tài khoản không còn trong danh sách thành viên.", code: "auth" };
@@ -1093,7 +1039,8 @@ export async function autoAdminSetSettingsCore(
     pricing?: string | undefined;
     update_url?: string | undefined;
     pay_qr?: string | undefined;
-    min_client_rev?: number | undefined;
+    server_closed?: boolean | undefined;
+    server_closed_message?: string | undefined;
   },
 ): Promise<Ok<{ settings: AutoSettings }> | Fail> {
   const check = await requireCallerIsAdmin(accessToken);
@@ -1122,10 +1069,14 @@ export async function autoAdminSetSettingsCore(
       return { ok: false, error: "Ảnh QR quá lớn (tối đa khoảng 1 MB sau khi mã hoá base64)." };
     rows.push({ key: "pay_qr", value: patch.pay_qr, updated_at: at });
   }
-  if (typeof patch.min_client_rev === "number" && Number.isFinite(patch.min_client_rev)) {
-    const n = Math.max(0, Math.min(1000, Math.floor(patch.min_client_rev)));
-    rows.push({ key: "min_client_rev", value: n, updated_at: at });
-  }
+  if (typeof patch.server_closed === "boolean")
+    rows.push({ key: "server_closed", value: patch.server_closed, updated_at: at });
+  if (typeof patch.server_closed_message === "string")
+    rows.push({
+      key: "server_closed_message",
+      value: patch.server_closed_message.trim().slice(0, 500),
+      updated_at: at,
+    });
   if (rows.length) {
     const { error } = await sb.from("auto_settings").upsert(rows);
     if (error) return { ok: false, error: error.message };
@@ -1203,57 +1154,31 @@ async function requireMemberOrAdmin(accessToken: string): Promise<{ ok: true } |
   return requireCallerIsAdmin(accessToken);
 }
 
-// Kho đáp án có thể rất lớn và app tải về định kỳ (quiz/get) -> nhớ trong bộ nhớ 5 phút cho quiz/get.
-// `h` = dấu vân tay của bản đang nhớ: app MỚI gửi lại (have) -> trùng thì chỉ trả {same:true}, khỏi gửi cả kho.
-let _quizMem: { at: number; v: Record<string, string>; h: string } | null = null;
+// Kho đáp án có thể rất lớn và app tải về định kỳ (quiz/get) -> nhớ trong bộ nhớ 5 phút cho quiz/get. quiz/submit LUÔN đọc mới từ DB (tránh ghi đè mất đáp án của người khác).
+let _quizMem: { at: number; v: Record<string, string> } | null = null;
 const QUIZ_MEM_TTL_MS = 300000;
-const quizFresh = () => !!_quizMem && Date.now() - _quizMem.at < QUIZ_MEM_TTL_MS;
-async function setQuizMem(v: Record<string, string>, at = Date.now()) {
-  _quizMem = { at, v, h: await shortHash(JSON.stringify(v)) };
-}
 async function readQuizBank(fresh = true): Promise<Record<string, string>> {
-  if (!fresh && _quizMem && quizFresh()) return _quizMem.v;
+  if (!fresh && _quizMem && Date.now() - _quizMem.at < QUIZ_MEM_TTL_MS) return _quizMem.v;
   const sb = await db();
   const { data } = await sb.from("auto_settings").select("value").eq("key", "quiz_bank").maybeSingle();
   const v = (data as { value?: unknown } | null)?.value;
-  const out: Record<string, string> = {};
   if (v && typeof v === "object" && !Array.isArray(v)) {
+    const out: Record<string, string> = {};
     for (const [k, a] of Object.entries(v as Record<string, unknown>)) if (typeof a === "string") out[k] = a;
+    _quizMem = { at: Date.now(), v: out };
+    return out;
   }
-  await setQuizMem(out);
-  return out;
+  _quizMem = { at: Date.now(), v: {} };
+  return {};
 }
 
 export async function autoQuizGetCore(
   accessToken: string,
-  have = "",
-): Promise<
-  | Ok<{ bank: Record<string, string>; count: number; hash: string; same?: true }>
-  | Fail
-> {
+): Promise<Ok<{ bank: Record<string, string>; count: number }> | Fail> {
   const who = await requireMemberOrAdmin(accessToken);
   if (!who.ok) return who;
   const bank = await readQuizBank(false);
-  const hash = _quizMem?.h ?? "";
-  const count = Object.keys(bank).length;
-  // App mới đã có đúng bản này -> không gửi lại cả kho (app cũ không gửi `have` -> luôn nhận đủ như trước).
-  if (have && hash && have === hash) return { ok: true, same: true, bank: {}, count, hash };
-  return { ok: true, bank, count, hash };
-}
-
-/** Lọc + chuẩn hoá các câu app gửi lên (tối đa 300 câu / lần). */
-function cleanQuizEntries(entries: Record<string, unknown>): Record<string, string> {
-  const out: Record<string, string> = {};
-  let n = 0;
-  for (const [q, a] of Object.entries(entries)) {
-    if (++n > 300) break; // mỗi lần gửi tối đa 300 câu
-    if (typeof a !== "string") continue;
-    const kq = q.trim().slice(0, 300);
-    const ka = a.trim().slice(0, 200);
-    if (kq.length < 4 || !ka) continue;
-    out[kq] = ka; // đáp án do game xác nhận sau khi trả lời -> bản mới nhất là bản đúng
-  }
-  return out;
+  return { ok: true, bank, count: Object.keys(bank).length };
 }
 
 export async function autoQuizSubmitCore(
@@ -1264,50 +1189,27 @@ export async function autoQuizSubmitCore(
   if (!who.ok) return who;
   if (!entries || typeof entries !== "object" || Array.isArray(entries))
     return { ok: false, error: "Dữ liệu không hợp lệ." };
-  const want = cleanQuizEntries(entries as Record<string, unknown>);
-
-  // 1) Bản nhớ còn mới cho thấy mọi câu đều đã có đúng đáp án -> không cần đụng DB.
-  if (_quizMem && quizFresh()) {
-    const mem = _quizMem.v;
-    for (const k of Object.keys(want)) if (mem[k] === want[k]) delete want[k];
-    if (!Object.keys(want).length) return { ok: true, added: 0, count: Object.keys(mem).length };
-  }
-  if (!Object.keys(want).length) return { ok: true, added: 0, count: _quizMem ? Object.keys(_quizMem.v).length : 0 };
-
-  // 2) Gộp NGUYÊN TỬ ngay trong DB (hàm auto_quiz_merge): không phải tải cả kho về rồi ghi đè -> không mất đáp án
-  //    khi 2 máy gửi cùng lúc, và không tốn băng thông đọc kho. Hàm chưa được tạo trong DB -> quay về cách cũ bên dưới.
-  const sb = await db();
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const { data: rpc, error: rpcErr } = await (sb as any).rpc("auto_quiz_merge", {
-    p_entries: want,
-    p_max: QUIZ_MAX_ENTRIES,
-  });
-  if (!rpcErr && rpc && typeof rpc === "object") {
-    const added = Number((rpc as { added?: unknown }).added) || 0;
-    const count = Number((rpc as { count?: unknown }).count) || 0;
-    if (added && _quizMem) {
-      // Vá bản nhớ (giữ nguyên mốc hết hạn) để quiz/get trên máy chủ này thấy ngay câu mới.
-      const v = { ..._quizMem.v, ...want };
-      await setQuizMem(v, _quizMem.at);
-    }
-    return { ok: true, added, count };
-  }
-
-  // Cách cũ (dự phòng): đọc mới cả kho, gộp, ghi lại.
   const bank = await readQuizBank();
   let added = 0;
-  for (const [kq, ka] of Object.entries(want)) {
+  let n = 0;
+  for (const [q, a] of Object.entries(entries as Record<string, unknown>)) {
+    if (++n > 300) break; // mỗi lần gửi tối đa 300 câu
+    if (typeof a !== "string") continue;
+    const kq = q.trim().slice(0, 300);
+    const ka = a.trim().slice(0, 200);
+    if (kq.length < 4 || !ka) continue;
     if (bank[kq] === ka) continue;
     if (!(kq in bank) && Object.keys(bank).length >= QUIZ_MAX_ENTRIES) continue;
-    bank[kq] = ka;
+    bank[kq] = ka; // đáp án do game xác nhận sau khi trả lời -> bản mới nhất là bản đúng
     added++;
   }
   if (added) {
+    const sb = await db();
     const { error } = await sb
       .from("auto_settings")
       .upsert([{ key: "quiz_bank", value: bank, updated_at: new Date().toISOString() }]);
     if (error) return { ok: false, error: error.message };
-    await setQuizMem(bank);
+    _quizMem = { at: Date.now(), v: bank };
   }
   return { ok: true, added, count: Object.keys(bank).length };
 }
