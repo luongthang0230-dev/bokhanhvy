@@ -12,8 +12,8 @@
 //
 // Thành viên (Header "Authorization: Bearer <access_token>")
 //   /api/auto/me              {}                         -> { ok, role, message, profile, server_time, contact, update_url }   (KHÔNG kèm bảng giá: tiết kiệm băng thông, bảng giá lấy ở login / status)
-//   /api/auto/session/acquire { device, host, ver }      -> { ok } | { ok:false, code:"busy", error }
-//   /api/auto/session/check   { device, host, ver }      -> { ok, state: "ok" | "kicked" }
+//   /api/auto/session/acquire { device, host, ver, rev } -> { ok } | { ok:false, code:"busy"|"update_required", error }
+//   /api/auto/session/check   { device, host, ver, rev } -> { ok, state: "ok" | "kicked", code?: "update_required", error? }
 //   /api/auto/session/release { device }                 -> { ok }
 //   /api/auto/quiz/get        {}                         -> { ok, bank: { câu: đáp án }, count }   (ngân hàng đáp án hỏi đáp dùng chung; admin cũng gọi được)
 //   /api/auto/quiz/submit     { entries: { câu: đáp án } } -> { ok, added, count }
@@ -26,7 +26,7 @@
 //   /api/auto/admin/password  { username, password }
 //   /api/auto/admin/delete    { username }
 //   /api/auto/admin/kick      { username }
-//   /api/auto/admin/settings  { registration_open?, contact?, pricing?, update_url?, pay_qr?, server_closed?, server_closed_message? }   (pricing / pay_qr là chuỗi lưu nguyên văn)
+//   /api/auto/admin/settings  { registration_open?, contact?, pricing?, update_url?, pay_qr?, server_closed?, server_closed_message?, min_client_rev? }   (pricing / pay_qr là chuỗi lưu nguyên văn)
 //   /api/auto/admin/import    { records: [...] }        (nhập users.json cũ của app, chạy 1 lần)
 //
 // Vòng quay nhân phẩm (chi tiết trong auto-spin-core.ts):
@@ -107,7 +107,8 @@ function clientIp(request: Request): string {
 }
 
 function deviceOf(body: Record<string, unknown>) {
-  return { device: str(body["device"]), host: str(body["host"]), ver: str(body["ver"]), platform: str(body["platform"]) };
+  return { device: str(body["device"]), host: str(body["host"]), ver: str(body["ver"]), platform: str(body["platform"]),
+    rev: typeof body["rev"] === "number" && Number.isFinite(body["rev"]) ? body["rev"] : undefined };
 }
 
 /** Trả Response nếu request thuộc "/api/auto/*", hoặc null nếu không liên quan. */
@@ -216,6 +217,10 @@ export async function handleAutoApiRequest(request: Request): Promise<Response |
             server_closed_message:
               typeof body["server_closed_message"] === "string"
                 ? (body["server_closed_message"] as string)
+                : undefined,
+            min_client_rev:
+              typeof body["min_client_rev"] === "number"
+                ? (body["min_client_rev"] as number)
                 : undefined,
           }),
         );

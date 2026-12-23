@@ -86,15 +86,15 @@ export type AutoStatus = "trial" | "active" | "disabled" | "pending";
 const STATUSES: string[] = ["trial", "active", "disabled", "pending"];
 
 /** Kết quả đánh giá 1 tài khoản: "member" = được dùng; còn lại = bị chặn kèm lý do. */
-export type AutoRole = "member" | "disabled" | "pending" | "trial_expired" | "expired" | "server_closed" | "old_client";
+export type AutoRole = "member" | "disabled" | "pending" | "trial_expired" | "expired" | "server_closed";
 
 /** Lời chào khi Admin bật "Ngừng hoạt động server" mà không đặt lời nhắn riêng. */
 export const AUTO_SERVER_CLOSED_DEFAULT_MSG =
   "Sever đã ngừng hoạt động, cảm ơn bạn đã ủng hộ suốt thời gian qua. Xin cảm ơn và tạm biệt!";
 
-/** Lời nhắn mặc định khi admin bật "Bắt buộc cập nhật" và app gửi lên rev cũ hơn mức yêu cầu. */
+/** Lời nhắn khi admin bật "Bắt buộc cập nhật" và app gửi lên rev cũ hơn mức yêu cầu. */
 export const AUTO_FORCE_UPDATE_DEFAULT_MSG =
-  "Phiên bản app đã cũ, vui lòng tải bản cập nhật mới nhất để tiếp tục sử dụng.";
+  "Phiên bản app đã cũ, bắt buộc phải cập nhật để dùng tiếp.\nHãy tắt hẳn app rồi mở lại để cập nhật bản mới.";
 
 export interface AutoProfile {
   status: AutoStatus;
@@ -160,7 +160,7 @@ export interface AutoSettings {
   server_closed: boolean;
   /** Lời nhắn hiện cho thành viên khi server_closed bật; rỗng = dùng AUTO_SERVER_CLOSED_DEFAULT_MSG. */
   server_closed_message: string;
-  /** App gửi lên rev (CLIENT_REV) < số này thì bị chặn đăng nhập (role old_client), phải cập nhật mới dùng được. 0 = không bắt buộc. */
+  /** App gửi lên rev (CLIENT_REV) < số này thì bị chặn (code update_required ở session/acquire, session/check). 0 = không bắt buộc. */
   min_client_rev: number;
 }
 
@@ -169,7 +169,7 @@ const AUTO_PRICING_MAX = 200000;
 const AUTO_UPDATE_URL_MAX = 500;
 const AUTO_PAY_QR_MAX = 1500000;
 
-type Fail = { ok: false; error: string; code?: "auth" | "busy" };
+type Fail = { ok: false; error: string; code?: "auth" | "busy" | "update_required" };
 type Ok<T> = { ok: true } & T;
 
 export type AutoLoginResult =
@@ -482,7 +482,6 @@ export async function autoRegisterCore(
 export async function autoLoginCore(
   usernameRaw: string,
   password: string,
-  rev?: number,
 ): Promise<AutoLoginResult> {
   const username = normUser(usernameRaw);
   const bad: Fail = { ok: false, error: "Sai tài khoản hoặc mật khẩu." };
@@ -503,20 +502,8 @@ export async function autoLoginCore(
       pay_qr: preSettings.pay_qr,
     };
   }
-  // Admin bật "Bắt buộc cập nhật": app gửi lên rev (CLIENT_REV) cũ hơn mức yêu cầu -> chặn đăng nhập,
-  // trỏ qua update_url. App không gửi rev (bản cũ hơn cả lúc chưa có cơ chế này) cũng bị coi là cũ.
-  if (preSettings.min_client_rev > 0 && (typeof rev !== "number" || !Number.isFinite(rev) || rev < preSettings.min_client_rev)) {
-    return {
-      ok: true,
-      role: "old_client",
-      message: AUTO_FORCE_UPDATE_DEFAULT_MSG,
-      server_time: nowS(),
-      contact: preSettings.contact,
-      pricing: preSettings.pricing,
-      update_url: preSettings.update_url,
-      pay_qr: preSettings.pay_qr,
-    };
-  }
+  // "Bắt buộc cập nhật" KHÔNG chặn ở đây: app gọi login không gửi rev, chặn ở login là chặn nhầm cả bản mới.
+  // Việc chặn nằm ở session/acquire và session/check (hai chỗ app có gửi rev) - xem isOldClient().
 
   const sb = await db();
   let m = await findMember(username);
@@ -656,6 +643,14 @@ interface DeviceInfo {
   ver: string;
   /** "pc" | "android". Thiếu / lạ => "pc". */
   platform?: string;
+  /** CLIENT_REV của app. Bản rất cũ không gửi. */
+  rev?: number | undefined;
+}
+
+/** Admin đang bật "Bắt buộc cập nhật" và app này cũ hơn mức yêu cầu (không gửi rev = bản rất cũ, cũng tính là cũ). */
+function isOldClient(settings: AutoSettings, rev: number | undefined): boolean {
+  const min = settings.min_client_rev;
+  return min > 0 && !(typeof rev === "number" && rev >= min);
 }
 
 function cleanDevice(d: DeviceInfo): DeviceInfo | null {
@@ -679,6 +674,8 @@ export async function autoSessionAcquireCore(
   const settings = await getSettingsCore();
   const ev = evaluate(who.member, settings.contact);
   if (ev.role !== "member") return { ok: false, error: ev.message };
+  if (isOldClient(settings, d.rev))
+    return { ok: false, code: "update_required", error: AUTO_FORCE_UPDATE_DEFAULT_MSG };
 
   const sb = await db();
   const { data, error } = await sb.rpc("auto_acquire_session", {
@@ -714,12 +711,24 @@ export async function autoSessionCheckCore(
       contact: string;
       update_url: string;
     }>
+  | Ok<{ state: "kicked"; code: "update_required"; error: string; server_time: number }>
   | Fail
 > {
   const who = await requireMember(accessToken);
   if (!who.ok) return who;
   const dev = cleanDevice(d);
   if (!dev) return { ok: false, error: "Thiếu mã thiết bị." };
+  // settings có nhớ 5 phút: không tốn thêm truy vấn.
+  const settings = await getSettingsCore();
+  // Phải là ok:true + state "kicked": app coi ok:false là lỗi mạng tạm thời và vẫn cho chạy tiếp.
+  if (isOldClient(settings, d.rev))
+    return {
+      ok: true,
+      state: "kicked",
+      code: "update_required",
+      error: AUTO_FORCE_UPDATE_DEFAULT_MSG,
+      server_time: nowS(),
+    };
   const sb = await db();
   const { data, error } = await sb.rpc("auto_check_session", {
     p_member: who.member.id,
@@ -730,8 +739,7 @@ export async function autoSessionCheckCore(
     p_platform: dev.platform,
   });
   if (error) return { ok: false, error: error.message || "Không kiểm tra được phiên đăng nhập." };
-  // Gửi kèm hồ sơ (như "me") -> app không phải gọi "me" định kỳ nữa. Member đã đọc sẵn ở requireMember, settings có nhớ 5 phút: không tốn thêm truy vấn.
-  const settings = await getSettingsCore();
+  // Gửi kèm hồ sơ (như "me") -> app không phải gọi "me" định kỳ nữa. Member đã đọc sẵn ở requireMember.
   const ev = evaluate(who.member, settings.contact);
   return {
     ok: true,
@@ -1063,6 +1071,7 @@ export async function autoAdminSetSettingsCore(
     pay_qr?: string | undefined;
     server_closed?: boolean | undefined;
     server_closed_message?: string | undefined;
+    min_client_rev?: number | undefined;
   },
 ): Promise<Ok<{ settings: AutoSettings }> | Fail> {
   const check = await requireCallerIsAdmin(accessToken);
@@ -1099,6 +1108,11 @@ export async function autoAdminSetSettingsCore(
       value: patch.server_closed_message.trim().slice(0, 500),
       updated_at: at,
     });
+  if (patch.min_client_rev !== undefined) {
+    if (!Number.isInteger(patch.min_client_rev) || patch.min_client_rev < 0 || patch.min_client_rev > 1000000)
+      return { ok: false, error: "Mốc phiên bản bắt buộc cập nhật không hợp lệ." };
+    rows.push({ key: "min_client_rev", value: patch.min_client_rev, updated_at: at });
+  }
   if (rows.length) {
     const { error } = await sb.from("auto_settings").upsert(rows);
     if (error) return { ok: false, error: error.message };
