@@ -86,11 +86,15 @@ export type AutoStatus = "trial" | "active" | "disabled" | "pending";
 const STATUSES: string[] = ["trial", "active", "disabled", "pending"];
 
 /** Kết quả đánh giá 1 tài khoản: "member" = được dùng; còn lại = bị chặn kèm lý do. */
-export type AutoRole = "member" | "disabled" | "pending" | "trial_expired" | "expired" | "server_closed";
+export type AutoRole = "member" | "disabled" | "pending" | "trial_expired" | "expired" | "server_closed" | "old_client";
 
 /** Lời chào khi Admin bật "Ngừng hoạt động server" mà không đặt lời nhắn riêng. */
 export const AUTO_SERVER_CLOSED_DEFAULT_MSG =
   "Sever đã ngừng hoạt động, cảm ơn bạn đã ủng hộ suốt thời gian qua. Xin cảm ơn và tạm biệt!";
+
+/** Lời nhắn mặc định khi admin bật "Bắt buộc cập nhật" và app gửi lên rev cũ hơn mức yêu cầu. */
+export const AUTO_FORCE_UPDATE_DEFAULT_MSG =
+  "Phiên bản app đã cũ, vui lòng tải bản cập nhật mới nhất để tiếp tục sử dụng.";
 
 export interface AutoProfile {
   status: AutoStatus;
@@ -156,6 +160,8 @@ export interface AutoSettings {
   server_closed: boolean;
   /** Lời nhắn hiện cho thành viên khi server_closed bật; rỗng = dùng AUTO_SERVER_CLOSED_DEFAULT_MSG. */
   server_closed_message: string;
+  /** App gửi lên rev (CLIENT_REV) < số này thì bị chặn đăng nhập (role old_client), phải cập nhật mới dùng được. 0 = không bắt buộc. */
+  min_client_rev: number;
 }
 
 // Giới hạn kích thước cài đặt do admin lưu (quá giới hạn thì BÁO LỖI, không cắt ngầm: app so sánh từng ký tự để biết đã lưu đúng chưa).
@@ -255,7 +261,7 @@ export function autoSettingsClearCache() {
   _settingsMem.clear();
 }
 async function getSettingsCore(opts: { pricing?: boolean; qr?: boolean } = {}): Promise<AutoSettings> {
-  const keys = ["registration_open", "contact", "update_url", "server_closed", "server_closed_message"];
+  const keys = ["registration_open", "contact", "update_url", "server_closed", "server_closed_message", "min_client_rev"];
   if (opts.pricing) keys.push("pricing");
   if (opts.qr) keys.push("pay_qr");
   const nowMs = Date.now();
@@ -283,6 +289,7 @@ async function getSettingsCore(opts: { pricing?: boolean; qr?: boolean } = {}): 
     server_closed: g("server_closed") === true,
     server_closed_message:
       typeof g("server_closed_message") === "string" ? (g("server_closed_message") as string) : "",
+    min_client_rev: Number(g("min_client_rev")) || 0,
   };
 }
 
@@ -475,6 +482,7 @@ export async function autoRegisterCore(
 export async function autoLoginCore(
   usernameRaw: string,
   password: string,
+  rev?: number,
 ): Promise<AutoLoginResult> {
   const username = normUser(usernameRaw);
   const bad: Fail = { ok: false, error: "Sai tài khoản hoặc mật khẩu." };
@@ -488,6 +496,20 @@ export async function autoLoginCore(
       ok: true,
       role: "server_closed",
       message: preSettings.server_closed_message || AUTO_SERVER_CLOSED_DEFAULT_MSG,
+      server_time: nowS(),
+      contact: preSettings.contact,
+      pricing: preSettings.pricing,
+      update_url: preSettings.update_url,
+      pay_qr: preSettings.pay_qr,
+    };
+  }
+  // Admin bật "Bắt buộc cập nhật": app gửi lên rev (CLIENT_REV) cũ hơn mức yêu cầu -> chặn đăng nhập,
+  // trỏ qua update_url. App không gửi rev (bản cũ hơn cả lúc chưa có cơ chế này) cũng bị coi là cũ.
+  if (preSettings.min_client_rev > 0 && (typeof rev !== "number" || !Number.isFinite(rev) || rev < preSettings.min_client_rev)) {
+    return {
+      ok: true,
+      role: "old_client",
+      message: AUTO_FORCE_UPDATE_DEFAULT_MSG,
       server_time: nowS(),
       contact: preSettings.contact,
       pricing: preSettings.pricing,
